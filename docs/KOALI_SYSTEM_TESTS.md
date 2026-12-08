@@ -4,8 +4,9 @@ N12 validates the **live** final Koali composition. It does not rerun product un
 
 Expected products:
 
+- Konnaxion — web, shell-critical, required ready.
 - Orgo — web, shell-critical, required ready.
-- Orgo Worlds — web, shell-critical, required ready.
+- Orgo Worlds — headless context runtime, required ready, no separate UI projection.
 - SemantiK Architect — headless, required ready, no fake UI projection.
 - Médiathèque kOA — web, shell-critical, required ready.
 - Konfid — headless, required ready, no fake UI projection.

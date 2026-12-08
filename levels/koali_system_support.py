@@ -53,7 +53,7 @@ def resolve_koali_root(cfg: dict) -> Path:
 
 
 def resolve_state_root(cfg: dict, koali_root: Path) -> Path:
-    raw = Path(str(_section(cfg).get("state_dir", ".koali-dev/state")))
+    raw = host_path(os.environ.get("KOALI_SPACES_STATE_ROOT") or str(_section(cfg).get("state_dir", ".koali-dev/state")))
     return raw.resolve(strict=False) if raw.is_absolute() else (koali_root / raw).resolve(strict=False)
 
 
@@ -109,13 +109,18 @@ class _LoopbackRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, target)
 
 
-def http_get(url: str, timeout: float) -> dict[str, Any]:
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def http_get(url: str, timeout: float, *, follow_redirects: bool = True) -> dict[str, Any]:
     """GET a loopback URL only. LevelUpDiag never turns this into general network access."""
     if not _loopback_url(url):
         return {"url": url, "status": None, "ok": False, "error": "non-loopback URL refused"}
     request = urllib.request.Request(url, headers={"User-Agent": "LevelUpDiag-Koali/2.6"})
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _LoopbackRedirectHandler()).open(request, timeout=timeout) as response:  # noqa: S310 - loopback guarded above
+        with urllib.request.build_opener(urllib.request.ProxyHandler({}), _LoopbackRedirectHandler() if follow_redirects else _NoRedirectHandler()).open(request, timeout=timeout) as response:  # noqa: S310 - loopback guarded above
             body = response.read(1024 * 1024)
             return {
                 "url": url,
@@ -129,6 +134,32 @@ def http_get(url: str, timeout: float) -> dict[str, Any]:
         return {"url": url, "status": int(exc.code), "ok": False, "body": body, "error": str(exc)}
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         return {"url": url, "status": None, "ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _health_projection(state: dict) -> dict | None:
+    rows = state.get("module_health")
+    if not isinstance(rows, list):
+        return None
+    result = {}
+    for row in rows:
+        if (not isinstance(row, dict) or not isinstance(row.get("module_id"), str)
+                or not isinstance(row.get("state"), str)
+                or type(row.get("affects_shell_state")) is not bool
+                or row["module_id"] in result):
+            return None
+        result[row["module_id"]] = (row["state"], row["affects_shell_state"])
+    return result
+
+
+def _probe_status_accepted(probe: dict, result: dict) -> bool:
+    status = result.get("status")
+    if type(status) is not int:
+        return False
+    statuses = probe.get("acceptedStatuses")
+    if isinstance(statuses, list) and statuses:
+        return status in statuses
+    # Owner contract defaults (legacy state without status policy uses the same default).
+    return 200 <= status < 400
 
 
 def _expected_products(section: dict) -> list[dict]:
@@ -478,7 +509,7 @@ def collect_koali_system_findings(
 
     state_files = {
         "ecosystem": state_root / "ecosystem-status.json",
-        "surface": state_root / "surface-runtime.json",
+        "surface": host_path(os.environ["KOALI_SPACES_SURFACE_REGISTRY"]).resolve() if os.environ.get("KOALI_SPACES_SURFACE_REGISTRY") else state_root / "surface-runtime.json",
         "active": state_root / "active-state.json",
     }
     missing_state = [name for name, path in state_files.items() if not path.is_file()]
@@ -571,17 +602,22 @@ def collect_koali_system_findings(
             expected_modules = set(_module_ids(active))
             public_modules = set(_module_ids(public_state))
             public_ready = public_state.get("state") == "ready"
+            canonical_health = _health_projection(active)
+            public_health = _health_projection(public_state)
+            projection_ok = (public_ready and expected_modules == public_modules
+                             and canonical_health is not None and public_health == canonical_health)
             findings.append(_finding(
                 "n12.shell.api_projection",
-                "PASS" if public_ready and expected_modules == public_modules else "FAIL",
+                "PASS" if projection_ok else "FAIL",
                 "presentation",
                 "Public shell API matches the canonical ready projection."
-                if public_ready and expected_modules == public_modules
+                if projection_ok
                 else "Public shell API diverges from the canonical active-state projection.",
                 evidence={
                     "state": public_state.get("state"),
                     "canonical_modules": sorted(expected_modules),
                     "public_modules": sorted(public_modules),
+                    "module_health_matches": canonical_health is not None and public_health == canonical_health,
                 },
             ))
             findings.extend(_public_shell_privacy_findings(public_state))
@@ -598,9 +634,10 @@ def collect_koali_system_findings(
                     "No independently testable required HTTP probe was declared for this product."
                 ))
                 continue
-            live_results = [http_client(str(probe["url"]), timeout) for probe in required_probes]
-            all_ready = all(result.get("ok") for result in live_results)
-            accepted = all_ready or allow_unready
+            live_results = [http_get(str(probe["url"]), timeout, follow_redirects=False)
+                            if http_client is http_get else http_client(str(probe["url"]), timeout)
+                            for probe in required_probes]
+            all_ready = all(_probe_status_accepted(probe, result) for probe, result in zip(required_probes, live_results))
             findings.append(_finding(
                 f"n12.product.{product_id}.live_probes",
                 "PASS" if all_ready else ("WARN" if allow_unready else "FAIL"),

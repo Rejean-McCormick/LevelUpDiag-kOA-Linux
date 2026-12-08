@@ -11,6 +11,8 @@ from unittest.mock import patch
 
 from levels.koali_system_support import (
     _LoopbackRedirectHandler,
+    _probe_status_accepted,
+    resolve_state_root,
     _public_shell_privacy_findings,
     collect_koali_system_findings,
     evaluate_loaded_state,
@@ -27,8 +29,9 @@ class KoaliSystemTests(unittest.TestCase):
         tool.mkdir()
         koali.mkdir()
         products = [
+            ("konnaxion", "konnaxion", True, True),
             ("orgo", "orgo", True, True),
-            ("orgo_worlds", "orgo_worlds", True, True),
+            ("orgo_worlds", "orgo_worlds", True, False),
             ("semantik_architect", "semantik_architect", False, False),
             ("koa_mediatheque", "koa_mediatheque", True, True),
             ("konfid", "konfid", False, False),
@@ -113,7 +116,7 @@ class KoaliSystemTests(unittest.TestCase):
         )
         bad = [f for f in findings if f["verdict"] in {"FAIL", "BLOCKED", "CONFIG_ERROR", "INFRA_ERROR", "ERROR"}]
         self.assertEqual(bad, [])
-        for product_id in ("semantik_architect", "konfid", "kor"):
+        for product_id in ("orgo_worlds", "semantik_architect", "konfid", "kor"):
             surface_check = next(f for f in findings if f["id"] == f"n12.product.{product_id}.headless_surface")
             projection_check = next(f for f in findings if f["id"] == f"n12.product.{product_id}.headless_projection")
             self.assertEqual(surface_check["verdict"], "PASS")
@@ -189,12 +192,33 @@ class KoaliSystemTests(unittest.TestCase):
         self.assertEqual(result["verdict"], "PARTIAL")
         self.assertFalse(metrics["live_http_checked"])
 
-    def test_missing_product_probes_are_partial_for_all_six_products(self):
+    def test_missing_product_probes_are_partial_for_all_seven_products(self):
         cfg, active = self.prepare_state(True)
         findings, _ = collect_koali_system_findings(cfg, http_client=lambda *_: {"ok": True, "body": json.dumps(active)})
         probes = [f for f in findings if f["id"].endswith(".live_probes")]
-        self.assertEqual(len(probes), 6)
+        self.assertEqual(len(probes), 7)
         self.assertTrue(all(f["verdict"] == "PARTIAL" for f in probes))
+
+    def test_public_health_cannot_disappear_while_shell_claims_ready(self):
+        cfg, active = self.prepare_state(True)
+        public = dict(active, module_health=[])
+        findings, _ = collect_koali_system_findings(cfg, http_client=lambda *_: {"ok": True, "body": json.dumps(public)})
+        result = next(f for f in findings if f["id"] == "n12.shell.api_projection")
+        self.assertEqual(result["verdict"], "FAIL")
+
+    def test_owner_status_policy_is_preserved(self):
+        self.assertTrue(_probe_status_accepted({"acceptedStatuses": [401]}, {"status": 401}))
+        self.assertFalse(_probe_status_accepted({"acceptedStatuses": [204]}, {"status": 200, "ok": True}))
+        self.assertTrue(_probe_status_accepted({}, {"status": 302}))
+        self.assertFalse(_probe_status_accepted({}, {"status": 404}))
+        self.assertFalse(_probe_status_accepted({}, {"status": None}))
+
+    def test_explicit_runtime_root_matches_owner_environment(self):
+        tmp, cfg, koali, *_ = self._fixture()
+        self.addCleanup(tmp.cleanup)
+        target = koali / "custom-state"
+        with patch.dict("os.environ", {"KOALI_SPACES_STATE_ROOT": str(target)}):
+            self.assertEqual(resolve_state_root(cfg, koali), target)
 
     def test_non_loopback_redirect_is_refused(self):
         handler = _LoopbackRedirectHandler()
